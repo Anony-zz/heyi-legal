@@ -1,0 +1,20 @@
+# Only application sources and explicitly approved documentation belong here.
+*
+!/.gitignore
+!/README.md
+!/CHANGELOG.md
+!/使用说明.md
+!/app.py
+!/library.py
+!/models.py
+!/install.py
+!/test_local.py
+!/index.html
+!/style.css
+!/board.js
+!/安装合议.command
+!/打开合议.command
+!/停用合议.command
+!/合议
+!/SKILL.md
+!/openai.yaml
