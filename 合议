@@ -2,4 +2,4 @@
 set -eu
 base="$HOME/Library/Application Support/LexCouncil/程序"
 python="$(cat "$base/python-path")"
-exec "$python" -B "$base/app.py" "$@"
+exec "$python" -E -s -B "$base/app.py" "$@"

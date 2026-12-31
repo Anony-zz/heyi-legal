@@ -1,0 +1,5 @@
+#!/bin/zsh
+set -eu
+base="$HOME/Library/Application Support/LexCouncil/程序"
+python="$(cat "$base/python-path")"
+exec "$python" -E -s -B "$base/document_cli.py" "$@"

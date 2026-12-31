@@ -1,0 +1,4 @@
+interface:
+  display_name: "深度推敲"
+  short_description: "比较独立意见，邀请设计顾问提供创意、方案和视觉建议"
+  default_prompt: "用 $decision-grill 推敲这项选择，先给建议和分歧，再问最能改变决定的问题。"

@@ -53,6 +53,7 @@ def get(c, cid):
 
 
 def init():
+    import delivery
     with db() as c:
         c.executescript("""
         PRAGMA journal_mode=WAL;
@@ -62,6 +63,7 @@ def init():
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,cid TEXT,title TEXT,lead TEXT,state TEXT,step TEXT,stamp INTEGER,packet TEXT,history TEXT DEFAULT '[]',result TEXT DEFAULT '{}');
         CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY,v TEXT);
         """)
+        delivery.init(c)
 
 
 def cache(k, default=None):
@@ -77,6 +79,90 @@ def put(k, v):
 
 def normalized(s):
     return unicodedata.normalize("NFC", str(s))
+
+
+def _client(c, cid):
+    # Local metadata, intentionally excluded from synced notes and model payloads.
+    row = c.execute("select v from cache where k=?", ("client-v1-" + cid,)).fetchone()
+    if not row:
+        return None
+    try:
+        record = json.loads(row[0])
+        if (
+            isinstance(record, dict)
+            and all(
+                isinstance(record.get(k), str) and record[k].strip()
+                for k in ("client", "basis", "revision")
+            )
+            and isinstance(record.get("stamp"), int)
+        ):
+            return record
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def client_info(c, cid):
+    client = _client(c, cid)
+    linked = []
+    if client:
+        for other in rows(
+            c, "select id,name from cases where arch=0 and id!=? order by name,id", cid
+        ):
+            match = _client(c, other["id"])
+            if match and match["client"] == client["client"]:
+                linked.append(other)
+        client = {k: client[k] for k in ("client", "basis", "stamp")}
+    return dict(client=client, sameClientCases=linked)
+
+
+def set_client(cid, data):
+    """Set an explicitly checked, local-only client identity. Never infer it from case names."""
+    guard(not os.getenv("LC_COUNCIL_CHILD"), "受派角色不能修改客户归属")
+    with lock, db() as c:
+        guard(not get(c, cid)["arch"], "历史库仅用于本地检索")
+        key = "client-v1-" + cid
+        if data.get("clear") is True:
+            guard(
+                not data.get("client") and not data.get("basis"),
+                "请分别指定或清除客户标识",
+            )
+            c.execute("delete from cache where k=?", (key,))
+        else:
+            client, basis = data.get("client"), data.get("basis")
+            guard(
+                isinstance(client, str) and isinstance(basis, str),
+                "需填写客户标识和核对依据",
+            )
+            client, basis = normalized(client.strip()), basis.strip()
+            guard(
+                0 < len(client) <= 160
+                and client.isprintable()
+                and 0 < len(basis) <= 500
+                and any(ch.isalnum() for ch in basis),
+                "请提供准确的客户唯一标识（160 字内）及核对依据（500 字内）",
+            )
+            old = _client(c, cid)
+            if not old or old["client"] != client or old["basis"] != basis:
+                record = dict(client=client, basis=basis, stamp=now(), revision=uid())
+                c.execute(
+                    "insert or replace into cache values(?,?)", (key, dump(record))
+                )
+        return client_info(c, cid)
+
+
+def same_client(c, cid, other):
+    guard(
+        isinstance(other, str) and other and cid != other, "请选择与本案不同的关联事项"
+    )
+    source = get(c, other)
+    guard(not source["arch"] and not get(c, cid)["arch"], "历史库仅用于本地检索")
+    a, b = _client(c, cid), _client(c, other)
+    guard(
+        a and b and a["client"] == b["client"],
+        "客户归属未核实或不一致，不能直接读取关联原件。跨客户原文需另行确认",
+    )
+    return source, a["revision"] + "." + b["revision"]
 
 
 def register(path, name="", arch=False):
@@ -107,7 +193,7 @@ def register(path, name="", arch=False):
                 "目录与已登记案件重叠，请按独立案件登记",
             )
         i = uid()
-        sync = 0
+        sync = 0  # Opt in per project, including when the root is configured.
         c.execute(
             "insert into cases(id,name,path,arch,sync) values(?,?,?,?,?)",
             (i, (name.strip() or p.name)[:80], str(p), int(arch), sync),
@@ -274,6 +360,10 @@ def scan(cid):
                     errors.append(rel)
         with db() as c:
             c.executemany("insert or replace into docs values(?,?,?,?,?,?,?,?)", new)
+            if a["scan"]:
+                c.executemany("""insert or replace into delivery_new(cid,path,seq)
+                                 select cid,path,seq from delivery_changes where cid=? and path=?""",
+                              [(cid, entry[1]) for entry in new if entry[1] not in old])
             if not errors:
                 for rel in set(old) - paths:
                     if old[rel] != "missing":
@@ -287,15 +377,20 @@ def scan(cid):
             )
 
 
-def files(cid, q="", across=False):
+def files(cid, q="", across=False, *, related_cid=None):
     q = normalized(q.strip())
     guard(not across or len(q) >= 2, "跨案检索至少输入两个字")
     with db() as c:
         get(c, cid)
+        if related_cid is not None:
+            guard(not across, "同一客户检索不混入跨客户结果")
+            c.execute("BEGIN")
+            same_client(c, cid, related_cid)
+            cid = related_cid
         op = "!=" if across else "="
         rs = rows(
             c,
-            f"""select d.cid,c.name,d.path,d.size,d.kind,d.changed,d.unread,
+            f"""select d.cid,c.name,d.path,d.stamp,d.size,d.kind,d.changed,d.unread,
         case when ?='' then '' else substr(body,max(1,instr(lower(body),lower(?))-35),115) end snippet
         from docs d join cases c on c.id=d.cid where d.cid{op}? and (instr(lower(d.path),lower(?)) or instr(lower(body),lower(?))) order by d.unread desc,d.changed desc,d.path limit 300""",
             q,
@@ -317,10 +412,13 @@ def note(cid, kind, body):
     with db() as c:
         get(c, cid)
         i = uid()
-        if not c.execute(
-            "select 1 from notes where cid=? and body=? and kind=? and done=0",
+        prior = c.execute(
+            "select id from notes where cid=? and body=? and kind=? and done=0",
             (cid, body, kind),
-        ).fetchone():
+        ).fetchone()
+        if prior:
+            return prior["id"]
+        else:
             c.execute(
                 "insert into notes(id,cid,kind,body,stamp) values(?,?,?,?,?)",
                 (i, cid, kind, body, now()),
@@ -399,7 +497,8 @@ def catalog():
         )
 
 
-def info(cid, visit=False):
+def info(cid, visit=False, target=None, verify=False):
+    import delivery
     with db() as c:
         a = get(c, cid)
         ns = rows(
@@ -407,12 +506,12 @@ def info(cid, visit=False):
         )
         jobs = rows(
             c,
-            "select id,cid,title,lead,state,step,stamp from jobs where cid=? order by stamp desc,rowid desc limit 60",
+            "select id,cid,title,lead,state,step,stamp,json_extract(packet,'$.plan.trace') trace from jobs where cid=? order by stamp desc,rowid desc limit 60",
             cid,
         )
         changed = rows(
             c,
-            "select path,kind from docs where cid=? and unread=1 order by changed desc",
+            "select path,kind,stamp,changed from docs where cid=? and unread=1 order by changed desc",
             cid,
         )
         prefs = rows(
@@ -426,31 +525,19 @@ def info(cid, visit=False):
         )
         if visit:
             c.execute("update cases set seen=? where id=?", (now(), cid))
-        pending = [r for r in ns if r["kind"] == "待决" and not r["done"]]
-        blockers = [x["body"] for x in pending]
-        if not a["scan"] or a["notice"]:
-            blockers.append(a["notice"] or "尚未完成索引")
-        if changed:
-            blockers.append(f"{len(changed)} 份材料变化尚未核对")
-        if any(j["state"] in ("执行中", "排队中") for j in jobs):
-            blockers.append("仍有双审在运行")
-        if not any(j["state"] == "已完成" for j in jobs):
-            blockers.append("尚无完成的双审记录")
-        if jobs and jobs[0]["state"] == "未完成":
-            blockers.append("最近双审未完成")
-        if jobs and jobs[0]["state"] == "已完成":
-            last = c.execute(
-                "select result from jobs where id=?", (jobs[0]["id"],)
-            ).fetchone()
-            if not pending and json.loads(last[0]).get("pending"):
-                blockers.append("按裁决修订后，请对新版重新双审")
-            if c.execute(
-                "select 1 from docs where cid=? and changed>? and path not like '对外材料/%' and path not like '内部材料/%'",
-                (cid, jobs[0]["stamp"]),
-            ).fetchone():
-                blockers.append("审阅后案卷有变化，请复核最新版本")
+        queues = delivery.queues(c, cid, ns, changed)
+        pending = [x for group in queues.values() for x in group if x["kind"] == "待决"]
+        decision = delivery.state(c, cid, target,
+                                  pending + [n for n in queues["补件"] if n["kind"]=="补件"],
+                                  changed, a, verify)
+        blockers = decision["blockers"]
         return dict(
             case=a,
+            delivery=decision,
+            queues=queues,
+            counts={k:len(v) for k,v in queues.items()},
+            topDecisions=queues["律师决策"][:3],
+            **client_info(c, cid),
             notes=ns,
             jobs=jobs,
             changed=changed,
@@ -465,7 +552,7 @@ def remind():
     with db() as c:
         candidates = rows(
             c,
-            """select cid,count(*) n from notes where ((kind='待决' and done=1) or kind='决策') group by cid""",
+            """select cid,count(*) n from notes where ((kind='待决' and done=1) or kind='决策') and not exists (select 1 from delivery_evidence e where e.nid=notes.id) group by cid""",
         )
     for r in candidates:
         cid = r["cid"]
@@ -475,7 +562,7 @@ def remind():
             with db() as c:
                 recent = rows(
                     c,
-                    "select body,answer from notes where cid=? and (kind='决策' or (kind='待决' and done=1)) order by stamp desc limit 12",
+                    "select body,answer from notes where cid=? and (kind='决策' or (kind='待决' and done=1)) and not exists (select 1 from delivery_evidence e where e.nid=notes.id) order by stamp desc limit 12",
                     cid,
                 )
             text = " ".join(x["body"] + " " + x["answer"] for x in recent)
@@ -511,6 +598,7 @@ def remind():
 
 
 def organize(cid, old, new):
+    import delivery
     with lock, db() as c:
         a = get(c, cid)
         p = Path(a["path"])
@@ -532,7 +620,7 @@ def organize(cid, old, new):
         )
         guard(
             all(not k.startswith(".") for k in Path(new).parts + Path(old).parts)
-            and "对外材料" not in Path(new).parts,
+            and not any(delivery.folder_name(x, True) for x in Path(new).parts + Path(old).parts),
             "不允许改动隐藏目录或绕过交付检查",
         )
         guard(
@@ -556,7 +644,7 @@ def organize(cid, old, new):
 
 
 def related(cid, query=""):
-    """Find locally related records. Outside documents never enter the review packet."""
+    """Local similarity alone never expands the authorized file selection."""
     terms = [
         "股权回购",
         "股权转让",
@@ -583,6 +671,7 @@ def related(cid, query=""):
         "跨境数据",
         "数据出境",
         "个人信息",
+        "ERP",
         "数据处理协议",
         "并购",
         "违约责任",

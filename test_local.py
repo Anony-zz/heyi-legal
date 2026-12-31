@@ -1,204 +1,123 @@
-"""Offline acceptance tests. Run from a clean process. No actual cases or CLI calls."""
-
-import tempfile, os, unittest, time
+import os,json,time,sys,tempfile,subprocess,unittest as u,threading
 from pathlib import Path
 from unittest.mock import patch
-
-sandbox = tempfile.TemporaryDirectory()
-home = Path(sandbox.name).resolve()
-os.environ.update(LEX_HOME=str(home / "store"), LEX_SYNC=str(home / "sync"))
-import app as A
-import models as M
-
-A.init()
-A.SYNC.mkdir()
-(A.SYNC / ".stfolder").mkdir()
-
-
-def make(f, s):
-    f.write_text(s)
-    t = time.time() - 15
-    os.utime(f, (t, t))
-
-
-def args():
-    return dict(
-        lead="codex",
-        source="标题为会谈记录。",
-        draft="标题为会谈计录。",
-        scope="仅本案已授权材料",
-        title="样稿",
-        goal="核对",
-    )
-
-
-def finding(level="一般"):
-    return dict(
-        level=level,
-        problem="名称有错字",
-        impact="称谓错误",
-        source="标题为会谈记录。",
-        original="会谈计录",
-        replacement="会谈记录",
-    )
-
-
-def respond(vote="同意"):
-    return dict(
-        summary="核对", positions=[dict(number=1, vote=vote, reason="对应原文")]
-    )
-
-
-def ask(f, votes):
-    events = []
-
-    def model(w, p, s):
-        events.append(w)
-        if len(events) == 1:
-            return dict(summary="更正", issues=[f])
-        return respond(votes[len(events) - 2])
-
-    return M.consult(args(), lambda *a: None, model), events
-
-
-class Test(unittest.TestCase):
-    def setUp(self):
-        self.d = A.SYNC / A.uid()
-        self.d.mkdir()
-        make(self.d / "证据.txt", "测试文件内容")
-        self.i = A.register(self.d)
-        A.scan(self.i)
-
-    def do(self, action, **kw):
-        return A.dispatch(action, dict(cid=self.i, **kw))
-
-    def runjob(self, findings):
-        def fake(w, p, s):
-            return (
-                dict(summary="核对完成", issues=findings)
-                if s == M.review_schema
-                else respond()
-            )
-
-        with (
-            patch.object(M, "quota", return_value=dict(remaining={"5小时": 20})),
-            patch.object(M, "invoke", side_effect=fake),
-        ):
-            key = self.do("review", **args())["id"]
-            A.pool.submit(lambda: None).result(timeout=5)
-            j = A.job(self.i, key)
-            self.assertEqual(j["state"], "已完成", j)
-        return key
-
-    def test_auto(self):
-        r, c = ask(finding(), ["同意"])
-        self.assertEqual(r["edits"], 1)
-        self.assertEqual(r["draft"], args()["source"])
-
-    def test_unverified(self):
-        f = finding()
-        f["source"] = "无来源"
-        self.assertTrue(ask(f, ["同意"])[0]["pending"])
-
-    def test_consensus(self):
-        self.assertEqual(ask(finding(), ["反对", "同意", "同意"])[0]["edits"], 1)
-        self.assertEqual(ask(finding(), ["反对", "反对", "反对"])[0]["pending"], [])
-
-    def test_related(self):
-        d = A.SYNC / A.uid()
-        d.mkdir()
-        make(d / "股权回购合同.txt", "其他客户绝密内容")
-        A.register(d, arch=True)
-        for v in A.catalog():
-            if v["path"] == str(d):
-                A.scan(v["id"])
-        out = self.do("related", q="股权回购")
-        self.assertTrue(out)
-        self.assertNotIn("其他客户绝密内容", str(out))
-
-    def test_major(self):
-        r, c = ask(finding("重大"), ["同意"])
-        self.assertEqual(r["edits"], 0)
-        self.assertTrue(r["pending"])
-
-    def test_rounds(self):
-        r, c = ask(finding(), ["反对", "同意", "反对", "同意", "反对"])
-        self.assertTrue(r["pending"])
-        self.assertEqual(r["rounds"], 2)
-        self.assertEqual(len(c), 6)
-
-    def test_quota(self):
-        for q in [{}, {"周": 0}]:
-            with (
-                patch.object(M, "quota", return_value={"remaining": q}),
-                patch.object(M, "invoke") as inv,
-            ):
-                with self.assertRaises(RuntimeError):
-                    M.consult(args(), lambda *a: None)
-                inv.assert_not_called()
-
-    def test_scan(self):
-        self.assertTrue(self.do("brief")["due"])
-        self.assertFalse(self.do("brief")["due"])
-        make(self.d / "反馈.txt", "新到的材料")
-        self.assertEqual(len(self.do("brief")["changed"]), 1)
-        self.assertEqual(len(self.do("files", q="新到的")), 1)
-        self.do("ack", paths=["反馈.txt"], asof=A.now())
-        self.assertEqual(len(self.do("info")["changed"]), 0)
-
-    def test_export(self):
-        k = self.runjob([])
-        with self.assertRaises(ValueError):
-            self.do("export", id=k, mode="对外材料")
-        p = self.do("export", id=k, mode="对外材料", confirm="我已核准本版")
-        self.assertEqual(Path(p["path"]).read_text(), args()["draft"])
-        make(self.d / "材料.txt", "新收到")
-        with self.assertRaises(ValueError):
-            self.do("export", id=k, mode="对外材料", confirm="我已核准本版")
-
-    def test_block(self):
-        k = self.runjob([finding("重大")])
-        pending = self.do("info")["pending"]
-        self.assertTrue(pending)
-        with self.assertRaises(ValueError):
-            self.do("export", id=k, mode="对外材料", confirm="我已核准本版")
-        self.do("settle", id=pending[0]["id"], answer="根据验收材料作调整")
-        with self.assertRaises(ValueError):
-            self.do("export", id=k, mode="对外材料", confirm="我已核准本版")
-        A.remind()
-        self.assertTrue(
-            [n for n in self.do("info")["notes"] if n["kind"] == "经验候选"]
-        )
-
-    def test_sync(self):
-        self.do("note", kind="事实", body="核准摘要")
-        self.do("note", kind="待决", body="不得同步的讨论")
-        self.do("sync", enabled=True)
-        buf = (A.SYNC / "内部工作摘要" / self.i / "项目摘要.md").read_text()
-        self.assertIn("核准摘要", buf)
-        self.assertNotIn("不得同步", buf)
-        self.assertEqual(len(list(self.d.iterdir())), 1)
-
-    def test_files(self):
-        make(self.d / "存在.txt", "保留")
-        for name in ["存在.txt", "../改.txt", "对外材料/改.txt", "output/改.txt"]:
-            with self.assertRaises(ValueError):
-                self.do("organize", old="证据.txt", new=name)
-        self.do("organize", old="证据.txt", new="原始证据/本件.txt")
-        self.assertEqual((self.d / "原始证据/本件.txt").read_text(), "测试文件内容")
-        self.assertEqual((self.d / "存在.txt").read_text(), "保留")
-
-    def test_across(self):
-        d = A.SYNC / A.uid()
-        d.mkdir()
-        make(d / "另案.txt", "另案专用片段")
-        i = A.register(d, arch=True)
-        A.scan(i)
-        self.assertEqual(self.do("files", q="另案专用片段"), [])
-        self.assertTrue(self.do("files", q="另案专用片段", across=True))
-        with self.assertRaises(ValueError):
-            self.do("review", **dict(args(), scope="其他案件"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+root=Path(__file__).parent.absolute()
+tmp=tempfile.TemporaryDirectory(dir=root,prefix="接续")
+home=Path(tmp.name)
+os.environ.update(LEX_HOME=str(home/"管理"),LEX_SYNC=str(home/"不关联"))
+import app,deliberation as D,library as L,models as M,council as C,continuation as K,materials
+L.init()
+D.setup()
+actual=M.neon_stream
+def deny(*a,**kw):raise AssertionError('offline')
+M.spawn_orig=M.spawn
+M.spawn=M.run=deny
+app.pool.submit=lambda fn,*a:fn(*a)
+M.quota=lambda who:dict(remaining={"5小时":98,"周":99},at=L.now())
+def dry(who,prompt,schema,**opts):
+    if schema==D.RESULT:
+        return dict(summary=who,grounds=[],alternative='',weakness='',questions=[],missing=[])
+    if schema==C.DRAFT:return dict(summary='模拟执笔',draft='内部测试稿',anchors=[],gaps=[])
+    if schema==C.BRIEF:return dict(summary='模拟分析',body='核对',anchors=[],gaps=[])
+    if schema==M.review_schema:return dict(summary='模拟复核',issues=[])
+    if schema==C.RED_SCHEMA:return dict(summary='质证',issues=[],checks=['测试'],keywords=[])
+    raise AssertionError(schema)
+M.invoke=dry
+def example():
+    p=home/('模拟'+L.uid())
+    p.mkdir()
+    f=p/'依据.txt'
+    f.write_text('测试依据')
+    os.utime(f,(time.time()-90,)*2)
+    cid=L.register(str(p));L.scan(cid)
+    return cid,f
+class Run(u.TestCase):
+    def pending(self,attach=True):
+        cid,f=example()
+        def err(who,prompt,schema,**opts):
+            if schema==M.review_schema:raise RuntimeError('模拟红队中断')
+            return dry(who,prompt,schema,**opts)
+        with patch.object(M,'invoke',err):
+            data=dict(cid=cid,goal='起草',title='内部测试',mode='dual',task='write',scope=materials.SCOPE)
+            data.update(dict(paths=[f.name]) if attach else dict(source='测试依据'))
+            i=app.dispatch('review',data)['id']
+            job=app.job(cid,i)
+            self.assertTrue(job['state']=='未完成' and '模拟红队中断' in job['step'],job['step'])
+        return cid,f,i
+    def test_reuse(self):
+        for attach in (True,False):
+            cid,f,i=self.pending(attach)
+            with patch.object(M,'invoke',side_effect=dry) as model:
+                j=app.dispatch('resume',dict(cid=cid,id=i))
+            out=app.job(cid,j['id'])
+            self.assertEqual(out['state'],'已完成',out['step'])
+            self.assertEqual(model.call_count,1)
+            self.assertTrue(out['result']['reviewed'])
+            self.assertEqual([x.get('reusedFrom') for x in out['history'] if x.get('result')],[i,i,None])
+            self.assertFalse(app.dispatch('check',dict(cid=cid,id=j['id']))['blockers'])
+            self.assertEqual(K.metrics(cid)['roles']['agy']['reused'],1)
+            with self.assertRaises(ValueError):app.dispatch('resume',dict(cid=cid,id=i))
+            self.assertEqual(app.job(cid,i)['state'],'未完成')
+    def test_changed(self):
+        cid,f,i=self.pending()
+        with self.assertRaises(ValueError):app.dispatch('resume',dict(cid=cid,id=i,draft='改写'))
+        other,_=example()
+        with self.assertRaises(ValueError):app.dispatch('resume',dict(cid=other,id=i))
+        stamp=f.stat().st_mtime_ns
+        f.write_text('测试更新')
+        os.utime(f,ns=(stamp,stamp))
+        with self.assertRaises(ValueError):app.dispatch('resume',dict(cid=cid,id=i))
+    def test_partial(self):
+        cid,f=example()
+        delay=threading.Event()
+        def slow(w,p,s,**o):
+            if w=='agy':delay.wait(3)
+            return dry(w,p,s)
+        with patch.object(M,'invoke',slow):
+            j=app.dispatch('grillstart',dict(cid=cid,goal='比较A与B',scope=materials.SCOPE,paths=[f.name]))
+            def read():
+                return app.dispatch('grillstatus',dict(cid=cid,id=j['id']))
+            with self.assertRaises(ValueError):app.dispatch('grillstatus',dict(cid='',id=j['id']))
+            for k in range(100):
+                status=read()
+                if 'codex' in status['answers']:break
+                time.sleep(.02)
+            self.assertEqual(list(status['answers']),['codex'],status)
+            self.assertFalse(status['done'] or status['reviewed'])
+            f.write_text("依据已更新")
+            delay.set()
+            for k in range(100):
+                status=read()
+                if status['done']:break
+                time.sleep(.02)
+            self.assertTrue(status['done'])
+            self.assertIn('变化',status['state'])
+            self.assertEqual(len(status['answers']),2)
+            self.assertFalse(status['reviewed'])
+    def test_neon(self):
+        init='print(\'{"event":"init"}\',flush=True)\n'
+        ack='print(\'{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}\',flush=True)\n'
+        result='print(\'{"event":"result","result":{"status":"SUCCESS"}}\',flush=True)\n'
+        wait='import sys,time\ntime.sleep(3)\n'
+        inp='import sys\nassert len(sys.stdin.readline().strip())==150000\n'
+        def play(program,t=2):
+            with patch.object(M,'spawn',M.spawn_orig):
+                return actual([sys.executable,'-B','-c',program],home,'测'*150000+'\n',t)
+        self.assertEqual(len(play(init+inp+ack+result+'assert not sys.stdin.read()').splitlines()),3)
+        with self.assertRaisesRegex(RuntimeError,'初始化'):play(wait,.3)
+        with self.assertRaisesRegex(RuntimeError,'未确认'):play(init+inp+wait,.3)
+        with self.assertRaisesRegex(RuntimeError,'未确认'):play(init+inp+result)
+        with self.assertRaisesRegex(RuntimeError,'重复初始化'):play(init+inp+init)
+        with self.assertRaises(subprocess.TimeoutExpired):play(init+inp+ack+wait,.3)
+    def test_fourth(self):
+        cid,f=example()
+        for n in range(4):
+            L.note(cid,'待决','〔重大〕事项'+str(n))
+        b=app.dispatch('brief',dict(cid=cid))
+        self.assertEqual(len(b['topDecisions']),3)
+        self.assertEqual(len(b['pending']),4)
+        i=app.dispatch('review',dict(cid=cid,mode='dual',task='write',goal='起草',source='测试依据',scope=materials.SCOPE))['id']
+        c=app.dispatch('check',dict(cid=cid,id=i))
+        self.assertEqual(len(c['impacts']),4,c)
+        self.assertTrue(c['blockers'])
+if __name__=='__main__':u.main(verbosity=2)

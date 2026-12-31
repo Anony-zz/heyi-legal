@@ -1,4 +1,4 @@
 interface:
-  display_name: "法律双审"
-  short_description: "审阅法律文书、跟进案件材料，核对未决事项再准备交付"
+  display_name: "合议 · heyi-legal"
+  short_description: "GPT 主办与分角色复核，Gemini 统一执笔，跟进待决事项"
   default_prompt: "请用 $lex-council 打开本案简报并检查待决事项。"
